@@ -8,4 +8,6 @@ import java.util.Optional;
 public interface UsuariosRepository extends JpaRepository<Usuarios, Long> {
 
     Optional<Usuarios> findFirstByEmailIgnoreCaseAndSenha(String email, String senha);
+
+    Optional<Usuarios> findFirstByEmailIgnoreCase(String email);
 }

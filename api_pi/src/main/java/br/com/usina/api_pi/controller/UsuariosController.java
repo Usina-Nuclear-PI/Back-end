@@ -5,6 +5,7 @@ import br.com.usina.api_pi.repository.UsuariosRepository;
 
 import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseEntity;
+import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
 import org.springframework.web.bind.annotation.*;
 
 import java.util.LinkedHashMap;
@@ -16,9 +17,11 @@ import java.util.Map;
 public class UsuariosController {
 
     private final UsuariosRepository repository;
+    private final BCryptPasswordEncoder encoder;
 
-    public UsuariosController(UsuariosRepository repository) {
+    public UsuariosController(UsuariosRepository repository, BCryptPasswordEncoder encoder) {
         this.repository = repository;
+        this.encoder = encoder;
     }
 
     // Login: o front chama POST /usuarios/login com { email, senha }
@@ -27,34 +30,84 @@ public class UsuariosController {
         String email = body.get("email") == null ? "" : body.get("email").trim();
         String senha = body.get("senha") == null ? "" : body.get("senha");
 
-        return repository.findFirstByEmailIgnoreCaseAndSenha(email, senha)
-                .map(u -> {
-                    // Nunca devolve a senha para o front
-                    Map<String, Object> usuario = new LinkedHashMap<>();
-                    usuario.put("id", u.getId());
-                    usuario.put("nome", u.getNome());
-                    usuario.put("email", u.getEmail());
+        Usuarios usuario = autenticar(email, senha);
 
-                    Map<String, Object> resposta = new LinkedHashMap<>();
-                    resposta.put("success", true);
-                    resposta.put("usuario", usuario);
-                    return ResponseEntity.ok(resposta);
-                })
-                .orElseGet(() -> {
-                    Map<String, Object> resposta = new LinkedHashMap<>();
-                    resposta.put("success", false);
-                    resposta.put("message", "Email ou senha inválidos");
-                    return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(resposta);
-                });
+        if (usuario == null) {
+            Map<String, Object> resposta = new LinkedHashMap<>();
+            resposta.put("success", false);
+            resposta.put("message", "Email ou senha inválidos");
+            return ResponseEntity.status(HttpStatus.UNAUTHORIZED).body(resposta);
+        }
+
+        // Nunca devolve a senha para o front
+        Map<String, Object> usuarioResposta = new LinkedHashMap<>();
+        usuarioResposta.put("id", usuario.getId());
+        usuarioResposta.put("nome", usuario.getNome());
+        usuarioResposta.put("email", usuario.getEmail());
+        usuarioResposta.put("tipo", usuario.getTipo());
+
+        Map<String, Object> resposta = new LinkedHashMap<>();
+        resposta.put("success", true);
+        resposta.put("usuario", usuarioResposta);
+        return ResponseEntity.ok(resposta);
+    }
+
+    /**
+     * Autentica comparando o hash BCrypt. Usuários criados antes do hash
+     * (senha em texto plano no banco) entram pelo caminho legado e são
+     * migrados para hash na hora do login.
+     */
+    private Usuarios autenticar(String email, String senha) {
+        if (email.isEmpty() || senha.isEmpty()) {
+            return null;
+        }
+
+        // 1) Busca só pelo e-mail e valida o hash
+        Usuarios usuario = repository.findFirstByEmailIgnoreCase(email).orElse(null);
+        if (usuario != null && usuario.getSenha() != null) {
+            if (usuario.getSenha().startsWith("$2")) {
+                // Já é hash BCrypt
+                if (encoder.matches(senha, usuario.getSenha())) {
+                    completarTipo(usuario);
+                    return usuario;
+                }
+                return null;
+            }
+
+            // 2) Legado: senha em texto plano — compara e migra para hash
+            if (usuario.getSenha().equals(senha)) {
+                usuario.setSenha(encoder.encode(senha));
+                completarTipo(usuario);
+                return repository.save(usuario);
+            }
+        }
+
+        return null;
+    }
+
+    /** Garante o tipo preenchido (coluna nova pode estar vazia) */
+    private void completarTipo(Usuarios usuario) {
+        if (usuario.getTipo() == null || usuario.getTipo().isBlank()) {
+            usuario.setTipo(
+                usuario.getEmail().toLowerCase().startsWith("admin") ? "admin" : "operador"
+            );
+            repository.save(usuario);
+        }
     }
 
     @GetMapping
     public List<Usuarios> listar() {
-        return repository.findAll();
+        return repository.findAll(); // senha nunca sai (WRITE_ONLY na entidade)
     }
 
     @PostMapping
     public ResponseEntity<Usuarios> criar(@RequestBody Usuarios usuario) {
+        // Hash da senha antes de salvar
+        usuario.setSenha(encoder.encode(usuario.getSenha()));
+        if (usuario.getTipo() == null || usuario.getTipo().isBlank()) {
+            usuario.setTipo("operador");
+        }
+
         Usuarios salvo = repository.save(usuario);
         return ResponseEntity.status(HttpStatus.CREATED).body(salvo);
     }
@@ -68,10 +121,44 @@ public class UsuariosController {
                 .map(existente -> {
                     existente.setNome(usuario.getNome());
                     existente.setEmail(usuario.getEmail());
-                    existente.setSenha(usuario.getSenha());
+                    // Se mandou senha nova, aplica hash; senão mantém a atual
+                    if (usuario.getSenha() != null && !usuario.getSenha().isBlank()) {
+                        existente.setSenha(encoder.encode(usuario.getSenha()));
+                    }
+                    if (usuario.getTipo() != null && !usuario.getTipo().isBlank()) {
+                        existente.setTipo(usuario.getTipo());
+                    }
 
                     Usuarios atualizado = repository.save(existente);
                     return ResponseEntity.ok(atualizado);
+                })
+                .orElse(ResponseEntity.notFound().build());
+    }
+
+    // Troca de senha (o admin usa no gerenciamento de usuários)
+    // PUT /usuarios/{id}/senha com { "senha": "novaSenha" }
+    @PutMapping("/{id}/senha")
+    public ResponseEntity<Map<String, Object>> trocarSenha(
+            @PathVariable Long id,
+            @RequestBody Map<String, String> body) {
+
+        String senha = body.get("senha");
+        if (senha == null || senha.trim().length() < 6) {
+            Map<String, Object> erro = new LinkedHashMap<>();
+            erro.put("success", false);
+            erro.put("message", "A senha deve ter pelo menos 6 caracteres");
+            return ResponseEntity.badRequest().body(erro);
+        }
+
+        return repository.findById(id)
+                .map(usuario -> {
+                    usuario.setSenha(encoder.encode(senha.trim()));
+                    repository.save(usuario);
+
+                    Map<String, Object> resposta = new LinkedHashMap<>();
+                    resposta.put("success", true);
+                    resposta.put("message", "Senha atualizada");
+                    return ResponseEntity.ok(resposta);
                 })
                 .orElse(ResponseEntity.notFound().build());
     }
